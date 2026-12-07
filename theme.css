@@ -205,6 +205,9 @@ body, .app-shell { background: var(--blue-coral); }
 .segmented button:not(.active):hover { background: #e5efec; color: #17323a; }
 
 .price-chart { overflow: hidden; border-color: #cad6d2; border-radius: 10px; background: #f8f9f6; }
+.chart-empty { display: flex; flex-direction: column; justify-content: center; gap: 12px; }
+.chart-empty button { border: 1px solid #0d807b; border-radius: 8px; background: #0d807b; color: #fffaf3; padding: 9px 14px; font: 600 .78rem var(--sans); cursor: pointer; }
+.chart-empty button:hover { background: #096a66; }
 .chart-footer { color: #586f74; }
 .level-panel { overflow: hidden; border-color: #cad6d2; border-radius: 10px; background: #f8f9f6; }
 .level-heading { background: #e9efec; }

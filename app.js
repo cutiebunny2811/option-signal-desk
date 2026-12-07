@@ -25,7 +25,7 @@
   const state = {
     db: null, user: null, focusSymbols: [], focusAssetTypes: {}, focusSignals: {}, alerts: [], focusInstrumentIds: {},
     focusScanAt: 0, focusScanCursor: 0, focusScanBusy: false, symbol: "", instrumentId: null,
-    call: null, put: null, expiry: "", side: "call", contractSymbol: "", charts: {}, chartFrame: "M1",
+    call: null, put: null, expiry: "", side: "call", contractSymbol: "", charts: {}, chartErrors: {}, chartFrame: "M1",
     chart: null, resizeObserver: null, busy: false, requestId: 0, lastError: "",
     lastOptionAttemptAt: 0, lastChartAttemptAt: {},
     lastInteractionAt: Date.now(), lastManualAt: 0, quotaPauseUntil: 0, planDirection: "wait", levelSide: "auto",
@@ -646,13 +646,19 @@
     container.replaceChildren();
     const data = sourceFor(state.chartFrame);
     const bars = barsFor(state.chartFrame);
+    container.setAttribute("role", bars.length ? "img" : "group");
     $("#chart-freshness").textContent = data?.fetched_at ? `${data.stale ? "แคชเก่า" : data.cached ? "จากแคช" : "อัปเดต"} · ${bkkTime(data.fetched_at)}` : "ยังไม่มีข้อมูล";
     const lastBar = bars.at(-1), closedAt = chartTime.barEndMs(lastBar, state.chartFrame);
     $("#chart-bar-meta").textContent = lastBar
       ? `ปิดแท่ง ${money(lastBar.close)} · ${state.chartFrame === "D" ? `วันตลาด ${chartTime.formatSessionDate(lastBar.time)}` : `${chartTime.formatBangkok(closedAt / 1000)} เวลาไทย`} · แผน Entry อิง 5m`
       : "ยังไม่มีแท่งที่ปิดครบ · เวลาใต้กราฟเป็นเวลาไทย";
     for (const button of $("#chart-frames").querySelectorAll("button")) button.classList.toggle("active", button.dataset.frame === state.chartFrame);
-    if (!bars.length) { container.innerHTML = `<div class="chart-empty">${state.busy ? "กำลังเปิดกราฟ…" : "ยังไม่มีกราฟสำหรับหุ้นนี้"}</div>`; return; }
+    if (!bars.length) {
+      const sourceFrame = ["M5", "M15"].includes(state.chartFrame) ? "M1" : state.chartFrame;
+      const failure = state.chartErrors[sourceFrame];
+      container.innerHTML = `<div class="chart-empty">${state.busy ? "กำลังเปิดกราฟ…" : `<span>${failure ? `กราฟยังโหลดไม่สำเร็จ: ${esc(failure)}` : "ยังไม่มีแท่งราคา"}</span><button type="button" data-chart-retry>ลองโหลดกราฟอีกครั้ง</button>`}</div>`;
+      return;
+    }
     const library = window.LightweightCharts;
     if (!library?.createChart) { container.innerHTML = `<div class="chart-empty">กราฟโหลดไม่สำเร็จ กรุณารีเฟรชหน้า</div>`; return; }
     const chart = library.createChart(container, {
@@ -822,6 +828,16 @@
   }
 
   async function getOptionChain(symbol, side, expiry) { return demo ? demoChain(symbol, side, expiry) : edge("option_chain", { symbol, option_type: side, expiry: expiry || null }); }
+  async function readChartCache(instrumentId, frame) {
+    try {
+      const { data, error } = await withDeadline(
+        (signal) => state.db.from("market_chart_cache").select("bars,fetched_at,source")
+          .eq("instrument_id", instrumentId).eq("timespan", frame).maybeSingle().abortSignal(signal),
+        6000, "อ่านแคชกราฟช้าเกิน 6 วินาที"
+      );
+      return !error && data?.bars?.length ? { ...data, cached: true, stale: true } : null;
+    } catch (_) { return null; }
+  }
   async function getChart(instrumentId, frame, symbol, onRefresh = null) {
     if (demo) {
       const price = demoChain(symbol, "call").underlying.price;
@@ -830,7 +846,13 @@
       return { bars: bars.map((bar) => ({ ...bar, open: bar.open * scale, high: bar.high * scale, low: bar.low * scale, close: bar.close * scale })), fetched_at: new Date().toISOString(), cached: false };
     }
     if (!instrumentId) return null;
-    const cached = await edge("chart", { instrument_id: instrumentId, timespan: frame });
+    let cached;
+    try { cached = await edge("chart", { instrument_id: instrumentId, timespan: frame }); }
+    catch (error) {
+      const fallback = await readChartCache(instrumentId, frame);
+      if (fallback) return { ...fallback, refresh_error: error.message };
+      throw error;
+    }
     const latestClosedHour = frame === "M60" ? closedBars(cached?.bars, "M60", cached).at(-1) : null;
     const hourNeedsRefresh = frame === "M60" && marketOpenNow() && (!latestClosedHour || Date.now() - chartTime.barEndMs(latestClosedHour, "M60") > 65 * 60_000);
     if (!cached?.stale && !hourNeedsRefresh) return cached;
@@ -931,7 +953,7 @@
     state.busy = true;
     state.lastError = "";
     if (symbolChanged) {
-      state.call = null; state.put = null; state.expiry = ""; state.contractSymbol = ""; state.charts = {}; state.levelSide = "auto"; state.vwapGate = null;
+      state.call = null; state.put = null; state.expiry = ""; state.contractSymbol = ""; state.charts = {}; state.chartErrors = {}; state.levelSide = "auto"; state.vwapGate = null;
       state.tradePlan = readStoredPlan();
       state.side = state.tradePlan?.direction === "down" ? "put" : "call";
       state.contractSymbol = state.tradePlan?.contractSymbol || "";
@@ -953,11 +975,12 @@
           run: getChart(instrumentId, frame, normalized, (value) => {
             if (requestId !== state.requestId) return;
             state.charts[frame] = value;
+            state.chartErrors[frame] = value?.bars?.length ? "" : value?.refresh_error || "ยังไม่มีแท่งราคา";
             updateFocusFromSelected();
             renderAll();
             if (value?.refresh_error) setStatus(`กราฟ: ${apiError.describe(value.refresh_error)}`, true);
           }),
-          apply: (value) => { state.charts[frame] = value; }
+          apply: (value) => { state.charts[frame] = value; state.chartErrors[frame] = value?.bars?.length ? "" : value?.refresh_error || "ยังไม่มีแท่งราคา"; }
         }))
       ];
       const results = await Promise.allSettled(requests.map(({ run, apply }) => Promise.resolve(run).then((value) => {
@@ -972,7 +995,13 @@
       const chartResults = results.slice(options ? 2 : 0);
       state.instrumentId = instrumentId;
       const errors = results.flatMap((result, index) => result.status === "rejected" ? [`${requests[index].label}: ${apiError.describe(result.reason)}`] : []);
+      results.forEach((result, index) => {
+        if (result.status === "rejected" && requests[index].label.startsWith("กราฟ ")) {
+          state.chartErrors[requests[index].label.slice(5)] = apiError.describe(result.reason);
+        }
+      });
       for (const result of chartResults) if (result.status === "fulfilled" && result.value?.refresh_error) errors.push(`กราฟ: ${apiError.describe(result.value.refresh_error)}`);
+      if (!barsFor("M1").length && state.chartErrors.M1 && !errors.some((message) => message.includes(state.chartErrors.M1))) errors.push(`กราฟ M1: ${state.chartErrors.M1}`);
       if (!instrumentId && frames.length && !demo) errors.push("กราฟใช้ได้เฉพาะหุ้นที่อยู่ในรายการ instruments ของ PCC");
       if (errors.some(apiError.isRateLimited)) state.quotaPauseUntil = Date.now() + 10 * 60_000;
       setStatus(errors.length ? `ข้อมูลบางส่วนยังไม่พร้อม: ${[...new Set(errors)].join(" · ")}` : "", errors.length > 0);
@@ -994,7 +1023,7 @@
   async function showDesk(user) {
     if (state.user?.id !== user?.id) {
       state.focusSignals = {}; state.focusInstrumentIds = {}; state.symbol = ""; state.instrumentId = null;
-      state.call = null; state.put = null; state.charts = {}; state.tradePlan = null; state.vwapGate = null;
+      state.call = null; state.put = null; state.charts = {}; state.chartErrors = {}; state.tradePlan = null; state.vwapGate = null;
     }
     state.user = user;
     $("#auth-shell").hidden = true;
@@ -1031,7 +1060,7 @@
     state.user = null;
     state.deviceSubscribed = false; state.serverMonitorEnabled = false; state.serverPauseUntil = 0; state.swRegistration = null; state.monitorError = "";
     state.focusSymbols = []; state.focusAssetTypes = {}; state.focusSignals = {}; state.alerts = []; state.focusInstrumentIds = {};
-    state.symbol = ""; state.instrumentId = null; state.call = null; state.put = null; state.charts = {}; state.tradePlan = null; state.vwapGate = null;
+    state.symbol = ""; state.instrumentId = null; state.call = null; state.put = null; state.charts = {}; state.chartErrors = {}; state.tradePlan = null; state.vwapGate = null;
     clearChart();
     $("#app-shell").hidden = true;
     $("#auth-shell").hidden = false;
@@ -1143,6 +1172,11 @@
     const sourceFrame = ["M5", "M15"].includes(state.chartFrame) ? "M1" : state.chartFrame;
     if (!state.charts[sourceFrame] && !state.busy) void loadSymbol(state.symbol, { options: false, chartFrames: [sourceFrame] });
   });
+  $("#price-chart").addEventListener("click", (event) => {
+    if (!event.target.closest("[data-chart-retry]") || state.busy || !state.symbol) return;
+    const sourceFrame = ["M5", "M15"].includes(state.chartFrame) ? "M1" : state.chartFrame;
+    void loadSymbol(state.symbol, { options: false, chartFrames: [sourceFrame] });
+  });
   $("#level-side").addEventListener("click", (event) => {
     const button = event.target.closest("[data-level-side]");
     if (!button) return;
@@ -1179,7 +1213,8 @@
     if (now - state.lastMonitorReadAt >= 90_000) void readMonitorState();
     const needOptions = now - state.lastOptionAttemptAt >= OPTION_POLL_MS;
     const frames = [];
-    if (now - (state.lastChartAttemptAt.M1 || 0) >= MINUTE_POLL_MS) frames.push("M1");
+    const minuteRetryMs = barsFor("M1").length && !state.charts.M1?.refresh_error ? MINUTE_POLL_MS : 30_000;
+    if (now - (state.lastChartAttemptAt.M1 || 0) >= minuteRetryMs) frames.push("M1");
     if (now - (state.lastChartAttemptAt.M60 || 0) >= HOUR_POLL_MS) void loadHourContext(state.symbol, state.instrumentId);
     if (needOptions || frames.length) await loadSymbol(state.symbol, { expiry: state.expiry, options: needOptions, chartFrames: frames, background: true });
     await maybeScanFocus();
