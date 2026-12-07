@@ -405,19 +405,23 @@
 
   function renderHeader() {
     const underlying = state.call?.underlying || state.put?.underlying || null;
-    const price = underlying?.price;
+    const lastMinuteBar = barsFor("M1").at(-1);
+    const price = underlying?.price ?? lastMinuteBar?.close;
     const change = underlying?.change_percent;
     $("#symbol-title").textContent = state.symbol || "—";
     $("#spot-price").textContent = money(price);
     $("#spot-change").textContent = signedPercent(change);
     $("#spot-change").className = `ticker-change ${numeric(change) === null ? "" : Number(change) >= 0 ? "positive" : "negative"}`;
-    $("#spot-time").textContent = underlying ? `ราคา quote หุ้น ณ ${bkkTime(underlying.market_time)} · ข้อมูล Option ณ ${bkkTime(state.call?.fetched_at || state.put?.fetched_at)} · เวลาไทย` : state.busy ? "กำลังโหลดข้อมูล" : "เลือกหุ้นเพื่อดูข้อมูล";
+    $("#spot-time").textContent = underlying
+      ? `ราคา quote หุ้น ณ ${bkkTime(underlying.market_time)} · ข้อมูล Option ณ ${bkkTime(state.call?.fetched_at || state.put?.fetched_at)} · เวลาไทย`
+      : lastMinuteBar ? `ราคาปิดแท่ง 1m ณ ${bkkTime(lastMinuteBar.time * 1000)} · Option quote ยังไม่พร้อม · เวลาไทย`
+        : state.busy ? "กำลังโหลดข้อมูล" : "เลือกหุ้นเพื่อดูข้อมูล";
     $("#symbol-input").value = state.symbol;
     $("#refresh-button").disabled = state.busy || !state.symbol;
     const badge = $("#source-pill");
-    badge.textContent = demo ? "DEMO / ข้อมูลตัวอย่าง" : state.call || state.put ? "WEBULL OPRA" : "รอข้อมูล";
+    badge.textContent = demo ? "DEMO / ข้อมูลตัวอย่าง" : state.call || state.put ? "WEBULL OPRA" : lastMinuteBar ? "กราฟ 1m" : "รอข้อมูล";
     badge.className = `source-pill ${demo ? "demo" : state.call || state.put ? "live" : ""}`;
-    $("#market-status").textContent = demo ? "โหมดตัวอย่าง" : state.busy ? "กำลังอ่านข้อมูล" : state.call || state.put ? "เชื่อม PCC แล้ว" : "รอข้อมูล";
+    $("#market-status").textContent = demo ? "โหมดตัวอย่าง" : state.busy ? "กำลังอ่านข้อมูล" : state.call || state.put ? "เชื่อม PCC แล้ว" : lastMinuteBar ? "รอ Option" : "รอข้อมูล";
     $("#market-status").classList.toggle("is-demo", demo);
   }
 
@@ -818,7 +822,7 @@
   }
 
   async function getOptionChain(symbol, side, expiry) { return demo ? demoChain(symbol, side, expiry) : edge("option_chain", { symbol, option_type: side, expiry: expiry || null }); }
-  async function getChart(instrumentId, frame, symbol) {
+  async function getChart(instrumentId, frame, symbol, onRefresh = null) {
     if (demo) {
       const price = demoChain(symbol, "call").underlying.price;
       const bars = demoBars(price, frame);
@@ -830,6 +834,12 @@
     const latestClosedHour = frame === "M60" ? closedBars(cached?.bars, "M60", cached).at(-1) : null;
     const hourNeedsRefresh = frame === "M60" && marketOpenNow() && (!latestClosedHour || Date.now() - chartTime.barEndMs(latestClosedHour, "M60") > 65 * 60_000);
     if (!cached?.stale && !hourNeedsRefresh) return cached;
+    if (cached?.bars?.length && onRefresh) {
+      void edge("chart", { instrument_id: instrumentId, timespan: frame, refresh: true })
+        .then(onRefresh)
+        .catch((error) => onRefresh({ ...cached, stale: true, refresh_error: error.message }));
+      return cached;
+    }
     try { return await edge("chart", { instrument_id: instrumentId, timespan: frame, refresh: true }); }
     catch (error) { return { ...cached, stale: true, refresh_error: error.message }; }
   }
@@ -933,22 +943,35 @@
       const startedAt = Date.now();
       if (options) state.lastOptionAttemptAt = startedAt;
       frames.forEach((frame) => { state.lastChartAttemptAt[frame] = startedAt; });
-      const results = await Promise.allSettled([
-        ...(options ? [getOptionChain(normalized, "call", expiry), getOptionChain(normalized, "put", expiry)] : []),
-        ...frames.map((frame) => getChart(instrumentId, frame, normalized))
-      ]);
+      const requests = [
+        ...(options ? [
+          { label: "Option CALL", run: getOptionChain(normalized, "call", expiry), apply: (value) => { state.call = value; state.expiry = value?.expiry || state.expiry || expiry; } },
+          { label: "Option PUT", run: getOptionChain(normalized, "put", expiry), apply: (value) => { state.put = value; state.expiry = value?.expiry || state.expiry || expiry; } }
+        ] : []),
+        ...frames.map((frame) => ({
+          label: `กราฟ ${frame}`,
+          run: getChart(instrumentId, frame, normalized, (value) => {
+            if (requestId !== state.requestId) return;
+            state.charts[frame] = value;
+            updateFocusFromSelected();
+            renderAll();
+            if (value?.refresh_error) setStatus(`กราฟ: ${apiError.describe(value.refresh_error)}`, true);
+          }),
+          apply: (value) => { state.charts[frame] = value; }
+        }))
+      ];
+      const results = await Promise.allSettled(requests.map(({ run, apply }) => Promise.resolve(run).then((value) => {
+        if (requestId === state.requestId) {
+          apply(value);
+          updateFocusFromSelected();
+          renderAll();
+        }
+        return value;
+      })));
       if (requestId !== state.requestId) return;
-      const callResult = options ? results[0] : null;
-      const putResult = options ? results[1] : null;
       const chartResults = results.slice(options ? 2 : 0);
       state.instrumentId = instrumentId;
-      if (options) {
-        if (callResult.status === "fulfilled") state.call = callResult.value;
-        if (putResult.status === "fulfilled") state.put = putResult.value;
-        state.expiry = state.call?.expiry || state.put?.expiry || expiry;
-      }
-      frames.forEach((frame, index) => { if (chartResults[index]?.status === "fulfilled") state.charts[frame] = chartResults[index].value; });
-      const errors = results.filter((result) => result.status === "rejected").map((result) => apiError.describe(result.reason));
+      const errors = results.flatMap((result, index) => result.status === "rejected" ? [`${requests[index].label}: ${apiError.describe(result.reason)}`] : []);
       for (const result of chartResults) if (result.status === "fulfilled" && result.value?.refresh_error) errors.push(`กราฟ: ${apiError.describe(result.value.refresh_error)}`);
       if (!instrumentId && frames.length && !demo) errors.push("กราฟใช้ได้เฉพาะหุ้นที่อยู่ในรายการ instruments ของ PCC");
       if (errors.some(apiError.isRateLimited)) state.quotaPauseUntil = Date.now() + 10 * 60_000;
